@@ -7,31 +7,55 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
     
     switch ($action) {
-        case 'savePedido':
-            $nombre = $_POST['nombre'] ?? '';
+        case 'saveProduct':
+            $persona = $_POST['persona'] ?? '';
             $producto = $_POST['producto'] ?? '';
             $cantidad = $_POST['cantidad'] ?? 0;
-            $total = $_POST['total'] ?? 0;
             
             try {
+                // Verificar si ya existe este producto para esta persona hoy
                 $stmt = $conexion->prepare(
-                    "INSERT INTO pedidos (nombre, producto, cantidad, total, fecha) 
-                     VALUES (?, ?, ?, ?, CURRENT_DATE) 
-                     ON CONFLICT (nombre, fecha) 
-                     DO UPDATE SET producto = ?, cantidad = ?, total = ?"
+                    "SELECT COUNT(*) FROM pedidos WHERE persona = ? AND pedido = ? AND fecha = CURRENT_DATE"
                 );
-                $stmt->execute([$nombre, $producto, $cantidad, $total, $producto, $cantidad, $total]);
+                $stmt->execute([$persona, $producto]);
+                $exists = $stmt->fetchColumn() > 0;
+                
+                if ($exists) {
+                    // Actualizar cantidad existente
+                    $stmt = $conexion->prepare(
+                        "UPDATE pedidos SET cantidad = ? WHERE persona = ? AND pedido = ? AND fecha = CURRENT_DATE"
+                    );
+                    $stmt->execute([$cantidad, $persona, $producto]);
+                } else {
+                    // Insertar nuevo producto
+                    $stmt = $conexion->prepare(
+                        "INSERT INTO pedidos (persona, pedido, cantidad, fecha) VALUES (?, ?, ?, CURRENT_DATE)"
+                    );
+                    $stmt->execute([$persona, $producto, $cantidad]);
+                }
                 echo json_encode(['success' => true]);
             } catch (Exception $e) {
                 echo json_encode(['success' => false, 'error' => $e->getMessage()]);
             }
             exit;
             
-        case 'deletePedido':
-            $nombre = $_POST['nombre'] ?? '';
+        case 'deleteProduct':
+            $persona = $_POST['persona'] ?? '';
+            $producto = $_POST['producto'] ?? '';
             try {
-                $stmt = $conexion->prepare("DELETE FROM pedidos WHERE nombre = ? AND fecha = CURRENT_DATE");
-                $stmt->execute([$nombre]);
+                $stmt = $conexion->prepare("DELETE FROM pedidos WHERE persona = ? AND pedido = ? AND fecha = CURRENT_DATE");
+                $stmt->execute([$persona, $producto]);
+                echo json_encode(['success' => true]);
+            } catch (Exception $e) {
+                echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+            }
+            exit;
+            
+        case 'deletePerson':
+            $persona = $_POST['persona'] ?? '';
+            try {
+                $stmt = $conexion->prepare("DELETE FROM pedidos WHERE persona = ? AND fecha = CURRENT_DATE");
+                $stmt->execute([$persona]);
                 echo json_encode(['success' => true]);
             } catch (Exception $e) {
                 echo json_encode(['success' => false, 'error' => $e->getMessage()]);
@@ -41,10 +65,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         case 'getProductSummary':
             try {
                 $stmt = $conexion->prepare(
-                    "SELECT producto as name, SUM(cantidad) as totalQuantity 
+                    "SELECT pedido as name, SUM(cantidad)::integer as totalQuantity 
                      FROM pedidos 
-                     WHERE fecha = CURRENT_DATE AND producto IS NOT NULL AND producto != '' 
-                     GROUP BY producto"
+                     WHERE fecha = CURRENT_DATE AND pedido IS NOT NULL AND pedido != '' 
+                     GROUP BY pedido 
+                     ORDER BY pedido"
                 );
                 $stmt->execute();
                 $summary = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -68,7 +93,7 @@ try {
 
 // Obtener pedidos del día actual
 try {
-    $stmt = $conexion->prepare("SELECT * FROM pedidos WHERE fecha = CURRENT_DATE ORDER BY nombre");
+    $stmt = $conexion->prepare("SELECT * FROM pedidos WHERE fecha = CURRENT_DATE ORDER BY persona");
     $stmt->execute();
     $pedidos = $stmt->fetchAll(PDO::FETCH_ASSOC);
 } catch (Exception $e) {
@@ -97,13 +122,6 @@ try {
     <main class="main-content">
         <button class="add-button" onclick="addPerson()">Agregar persona</button>
         
-        <div class="headers">
-            <span>Nombre</span>
-            <span>Producto</span>
-            <span>Cantidad</span>
-            <span>Total</span>
-        </div>
-        
         <div id="persons-container">
             <!-- Los pedidos existentes se cargan aquí -->
         </div>
@@ -116,7 +134,7 @@ try {
     </main>
 
     <script>
-        // Datos globales
+        // Datos globales - ahora cada persona tiene múltiples productos
         let persons = [];
         let options = <?php echo json_encode($productos); ?>;
         let productSummary = [];
@@ -129,20 +147,63 @@ try {
         };
 
         function loadExistingPedidos() {
-            <?php foreach ($pedidos as $pedido): ?>
-            persons.push({
-                name: '<?php echo htmlspecialchars($pedido['nombre']); ?>',
-                selectedOption: '<?php echo htmlspecialchars($pedido['producto']); ?>',
-                quantity: <?php echo $pedido['cantidad']; ?>,
-                total: <?php echo $pedido['total']; ?>
+            // Limpiar datos existentes
+            persons = [];
+            
+            // Usar datos JSON desde PHP en lugar de generar JavaScript dinámico
+            const pedidosData = <?php echo json_encode($pedidos); ?>;
+            
+            // Agrupar pedidos por persona
+            const pedidosGrouped = {};
+            pedidosData.forEach(pedido => {
+                const personName = pedido.persona;
+                if (!pedidosGrouped[personName]) {
+                    pedidosGrouped[personName] = [];
+                }
+                pedidosGrouped[personName].push({
+                    product: pedido.pedido,
+                    quantity: parseInt(pedido.cantidad)
+                });
             });
-            <?php endforeach; ?>
+            
+            // Convertir a estructura de persons
+            Object.keys(pedidosGrouped).forEach(personName => {
+                const products = pedidosGrouped[personName].map(item => ({
+                    selectedOption: item.product,
+                    quantity: item.quantity,
+                    total: 0
+                }));
+                
+                persons.push({
+                    name: personName,
+                    products: products
+                });
+            });
+            
+            // Calcular totales para pedidos existentes
+            persons.forEach((person, personIndex) => {
+                person.products.forEach((product, productIndex) => {
+                    calculateProductTotal(personIndex, productIndex);
+                });
+            });
+            
             renderPersons();
         }
 
         function addPerson() {
             persons.push({
                 name: '',
+                products: [{
+                    selectedOption: '',
+                    quantity: 0,
+                    total: 0
+                }]
+            });
+            renderPersons();
+        }
+
+        function addProductToPerson(personIndex) {
+            persons[personIndex].products.push({
                 selectedOption: '',
                 quantity: 0,
                 total: 0
@@ -150,37 +211,16 @@ try {
             renderPersons();
         }
 
-        function deletePerson(index) {
-            const person = persons[index];
-            if (person.name) {
-                // Si tiene nombre, eliminar de la base de datos
+        function deleteProduct(personIndex, productIndex) {
+            const person = persons[personIndex];
+            const product = person.products[productIndex];
+            
+            // Si tiene datos, eliminar de la base de datos
+            if (person.name && product.selectedOption) {
                 fetch('index.php', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `action=deletePedido&nombre=${encodeURIComponent(person.name)}`
-                });
-            }
-            persons.splice(index, 1);
-            renderPersons();
-            loadProductSummary();
-        }
-
-        function calculateTotal(index) {
-            const person = persons[index];
-            const selectedProduct = options.find(opt => opt.name === person.selectedOption);
-            if (selectedProduct && person.quantity) {
-                person.total = selectedProduct.price * person.quantity;
-                renderPersons();
-            }
-        }
-
-        function savePedido(index) {
-            const person = persons[index];
-            if (person.name && person.selectedOption && person.quantity > 0) {
-                fetch('index.php', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `action=savePedido&nombre=${encodeURIComponent(person.name)}&producto=${encodeURIComponent(person.selectedOption)}&cantidad=${person.quantity}&total=${person.total}`
+                    body: `action=deleteProduct&persona=${encodeURIComponent(person.name)}&producto=${encodeURIComponent(product.selectedOption)}`
                 })
                 .then(response => response.json())
                 .then(data => {
@@ -189,45 +229,132 @@ try {
                     }
                 });
             }
+            
+            person.products.splice(productIndex, 1);
+            
+            // Si no quedan productos, eliminar la persona
+            if (person.products.length === 0) {
+                persons.splice(personIndex, 1);
+            }
+            
+            renderPersons();
+        }
+
+        function deletePerson(personIndex) {
+            const person = persons[personIndex];
+            if (person.name) {
+                // Eliminar todos los productos de esta persona de la base de datos
+                fetch('index.php', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                    body: `action=deletePerson&persona=${encodeURIComponent(person.name)}`
+                })
+                .then(response => response.json())
+                .then(data => {
+                    if (data.success) {
+                        loadProductSummary();
+                    }
+                });
+            }
+            persons.splice(personIndex, 1);
+            renderPersons();
+        }
+
+        function calculateProductTotal(personIndex, productIndex) {
+            const person = persons[personIndex];
+            const product = person.products[productIndex];
+            const selectedProduct = options.find(opt => opt.name === product.selectedOption);
+            if (selectedProduct && product.quantity) {
+                product.total = selectedProduct.price * product.quantity;
+            } else {
+                product.total = 0;
+            }
+            renderPersons();
+        }
+
+        function saveProduct(personIndex, productIndex) {
+            const person = persons[personIndex];
+            const product = person.products[productIndex];
+            
+            if (person.name && product.selectedOption && product.quantity > 0) {
+                fetch('index.php', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                    body: `action=saveProduct&persona=${encodeURIComponent(person.name)}&producto=${encodeURIComponent(product.selectedOption)}&cantidad=${product.quantity}`
+                })
+                .then(response => response.json())
+                .then(data => {
+                    console.log('Save product response:', data); // Debug
+                    if (data.success) {
+                        loadProductSummary();
+                    } else {
+                        console.error('Error saving product:', data.error);
+                    }
+                })
+                .catch(error => {
+                    console.error('Save product error:', error);
+                });
+            }
         }
 
         function renderPersons() {
             const container = document.getElementById('persons-container');
             container.innerHTML = '';
             
-            persons.forEach((person, index) => {
-                const personBox = document.createElement('div');
-                personBox.className = 'person-box';
+            persons.forEach((person, personIndex) => {
+                const personContainer = document.createElement('div');
+                personContainer.className = 'person-container';
                 
-                personBox.innerHTML = `
-                    <input type="text" value="${person.name}" placeholder="Nombre de la persona" 
-                           onblur="updatePersonName(${index}, this.value); savePedido(${index})">
-                    <select onchange="updatePersonOption(${index}, this.value); calculateTotal(${index}); savePedido(${index})">
-                        <option value="">Selecciona una opción</option>
-                        ${options.map(opt => `<option value="${opt.name}" ${opt.name === person.selectedOption ? 'selected' : ''}>${opt.name}</option>`).join('')}
-                    </select>
-                    <input type="number" value="${person.quantity}" placeholder="Cantidad" 
-                           oninput="updatePersonQuantity(${index}, this.value); calculateTotal(${index}); savePedido(${index})">
-                    <div class="total-delete">
-                        <span>$${(person.total / 1000).toFixed(3)}</span>
-                        <button class="delete-button" onclick="deletePerson(${index})">×</button>
+                // Calcular total de la persona sumando todos los productos
+                const totalPerson = person.products.reduce((sum, product) => {
+                    return sum + (product.total || 0);
+                }, 0);
+                
+                personContainer.innerHTML = `
+                    <div class="person-header">
+                        <input type="text" value="${person.name}" placeholder="Nombre de la persona" 
+                               onblur="updatePersonName(${personIndex}, this.value)" class="person-name-input">
+                        <div class="person-total">Total: $${(totalPerson / 1000).toFixed(3)}</div>
+                        <button class="add-product-button" onclick="addProductToPerson(${personIndex})">+ Producto</button>
+                        <button class="delete-person-button" onclick="deletePerson(${personIndex})">Eliminar Persona</button>
                     </div>
+                    <div class="products-container" id="products-${personIndex}"></div>
                 `;
                 
-                container.appendChild(personBox);
+                container.appendChild(personContainer);
+                
+                // Renderizar productos de esta persona
+                const productsContainer = document.getElementById(`products-${personIndex}`);
+                person.products.forEach((product, productIndex) => {
+                    const productBox = document.createElement('div');
+                    productBox.className = 'product-box';
+                    
+                    productBox.innerHTML = `
+                        <select onchange="updateProductOption(${personIndex}, ${productIndex}, this.value); calculateProductTotal(${personIndex}, ${productIndex}); saveProduct(${personIndex}, ${productIndex})">
+                            <option value="">Selecciona un producto</option>
+                            ${options.map(opt => `<option value="${opt.name}" ${opt.name === product.selectedOption ? 'selected' : ''}>${opt.name}</option>`).join('')}
+                        </select>
+                        <input type="number" value="${product.quantity}" placeholder="Cantidad" 
+                               oninput="updateProductQuantity(${personIndex}, ${productIndex}, this.value); calculateProductTotal(${personIndex}, ${productIndex}); saveProduct(${personIndex}, ${productIndex})">
+                        <div class="product-total">$${(product.total / 1000).toFixed(3)}</div>
+                        <button class="delete-product-button" onclick="deleteProduct(${personIndex}, ${productIndex})">×</button>
+                    `;
+                    
+                    productsContainer.appendChild(productBox);
+                });
             });
         }
 
-        function updatePersonName(index, value) {
-            persons[index].name = value;
+        function updatePersonName(personIndex, value) {
+            persons[personIndex].name = value;
         }
 
-        function updatePersonOption(index, value) {
-            persons[index].selectedOption = value;
+        function updateProductOption(personIndex, productIndex, value) {
+            persons[personIndex].products[productIndex].selectedOption = value;
         }
 
-        function updatePersonQuantity(index, value) {
-            persons[index].quantity = parseInt(value) || 0;
+        function updateProductQuantity(personIndex, productIndex, value) {
+            persons[personIndex].products[productIndex].quantity = parseInt(value) || 0;
         }
 
         function loadProductSummary() {
@@ -238,10 +365,16 @@ try {
             })
             .then(response => response.json())
             .then(data => {
+                console.log('Product Summary Data:', data); // Debug
                 if (!data.error) {
                     productSummary = data;
                     renderProductSummary();
+                } else {
+                    console.error('Error loading product summary:', data.error);
                 }
+            })
+            .catch(error => {
+                console.error('Fetch error:', error);
             });
         }
 
@@ -249,14 +382,18 @@ try {
             const summaryDiv = document.getElementById('product-summary');
             const summaryGrid = document.getElementById('summary-grid');
             
-            if (productSummary.length > 0) {
+            if (productSummary && productSummary.length > 0) {
                 summaryDiv.style.display = 'block';
-                summaryGrid.innerHTML = productSummary.map(item => `
-                    <div class="summary-item">
-                        <span class="summary-product">${item.name}</span>
-                        <span class="summary-quantity">${item.totalQuantity} unidades</span>
-                    </div>
-                `).join('');
+                summaryGrid.innerHTML = productSummary.map(item => {
+                    const productName = item.name || item.pedido || 'Producto sin nombre';
+                    const quantity = item.totalQuantity || item.totalquantity || 0;
+                    return `
+                        <div class="summary-item">
+                            <span class="summary-product">${productName}</span>
+                            <span class="summary-quantity">${quantity} unidades</span>
+                        </div>
+                    `;
+                }).join('');
             } else {
                 summaryDiv.style.display = 'none';
             }
