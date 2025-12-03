@@ -1,0 +1,17 @@
+version: '3.8'
+
+services:
+  web:
+    build: .
+    container_name: DomiciliosApp
+    ports:
+      - "80:80"
+    volumes:
+      - .:/var/www/html
+    environment:
+      - DB_HOST=ep-round-tree-a551uewg-pooler.us-east-2.aws.neon.tech
+      - DB_PORT=5432
+      - DB_NAME=Panaderia
+      - DB_USER=AGV
+      - DB_PASSWORD=TtfvlRibHh93
+    restart: unless-stopped
